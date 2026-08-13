@@ -311,25 +311,100 @@ def fetch_psx(ticker: str, years: int):
     return None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_yf_bulk(symbols: tuple, years: int, adjust: bool):
-    """One bulk call for the whole universe — far faster than looping."""
+@st.cache_data(ttl=1800, show_spinner=False)
+def yf_selftest():
+    """Can this host reach Yahoo at all? Distinguishes 'no network' from
+    'ticker has no data' -- two problems with completely different fixes."""
     if not YF_OK:
-        return None
+        return False, "yfinance is not installed (add it to requirements.txt, then Reboot app)"
     try:
-        d = yf.download(list(symbols), period=f"{years}y",
-                        auto_adjust=adjust, progress=False, threads=True)
+        d = yf.download("AAPL", period="1mo", progress=False, auto_adjust=True)
         if d is None or d.empty:
-            return None
-        if not isinstance(d.columns, pd.MultiIndex):       # single ticker case
-            d.columns = pd.MultiIndex.from_product([d.columns, [symbols[0]]])
-        close = d["Close"].stack().rename("close")
-        vol = d["Volume"].stack().rename("volume")
-        out = pd.concat([close, vol], axis=1).reset_index()
-        out.columns = ["date", "ticker", "close", "volume"]
-        return out.dropna()
-    except Exception:
-        return None
+            return False, "Reached yfinance but AAPL returned no rows — Yahoo is blocking this host"
+        return True, f"OK — AAPL returned {len(d)} rows"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:160]}"
+
+
+def _wide_to_long(d, wanted):
+    """Convert a yf.download frame to long format WITHOUT .stack().
+    stack() changed behaviour across pandas 2.x and silently returns
+    the wrong shape on some versions — this loop is version-proof."""
+    if d is None or d.empty:
+        return pd.DataFrame()
+    if not isinstance(d.columns, pd.MultiIndex):
+        d = pd.concat({c: d[[c]].rename(columns={c: wanted[0]}) for c in d.columns}, axis=1)
+        d.columns = pd.MultiIndex.from_tuples([(a, wanted[0]) for a, _ in d.columns])
+    lvl0 = set(d.columns.get_level_values(0))
+    if "Close" not in lvl0:
+        return pd.DataFrame()
+    close = d["Close"]
+    vol = d["Volume"] if "Volume" in lvl0 else close * np.nan
+    if isinstance(close, pd.Series):
+        close = close.to_frame(wanted[0])
+        vol = vol.to_frame(wanted[0])
+    out = []
+    for t in close.columns:
+        v = vol[t] if t in vol.columns else pd.Series(np.nan, index=close.index)
+        f = pd.DataFrame({"date": close.index, "ticker": t,
+                          "close": close[t].values, "volume": v.values})
+        f = f.dropna(subset=["close"])
+        if len(f) >= 60:
+            out.append(f)
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_yf(symbols: tuple, years: int, adjust: bool):
+    """Bulk download, then per-ticker retry for whatever the bulk call
+    missed. Returns (panel, diagnostics) -- never silently empty."""
+    diag = []
+    if not YF_OK:
+        return pd.DataFrame(), [{"ticker": "ALL", "rows": 0,
+                                 "status": "yfinance not installed"}]
+
+    panel = pd.DataFrame()
+    try:
+        d = yf.download(list(symbols), period=f"{years}y", auto_adjust=adjust,
+                        progress=False, threads=True)
+        panel = _wide_to_long(d, list(symbols))
+    except Exception as e:
+        diag.append({"ticker": "BULK", "rows": 0,
+                     "status": f"bulk failed: {type(e).__name__}: {str(e)[:80]}"})
+
+    got = set(panel["ticker"].unique()) if not panel.empty else set()
+    missing = [s for s in symbols if s not in got]
+
+    # per-ticker retry for the stragglers
+    extra = []
+    for s in missing[:80]:
+        try:
+            h = yf.Ticker(s).history(period=f"{years}y", auto_adjust=adjust)
+            if h is None or h.empty:
+                diag.append({"ticker": s, "rows": 0, "status": "no rows returned"})
+                continue
+            h = h.reset_index()
+            dcol = "Date" if "Date" in h.columns else h.columns[0]
+            f = pd.DataFrame({"date": pd.to_datetime(h[dcol]), "ticker": s,
+                              "close": pd.to_numeric(h["Close"], errors="coerce"),
+                              "volume": pd.to_numeric(h.get("Volume", np.nan),
+                                                      errors="coerce")}).dropna(subset=["close"])
+            if len(f) < 60:
+                diag.append({"ticker": s, "rows": len(f), "status": "under 60 rows — too short"})
+                continue
+            extra.append(f)
+            diag.append({"ticker": s, "rows": len(f), "status": "ok (per-ticker retry)"})
+        except Exception as e:
+            diag.append({"ticker": s, "rows": 0,
+                         "status": f"{type(e).__name__}: {str(e)[:60]}"})
+
+    if extra:
+        panel = pd.concat([panel] + extra, ignore_index=True) if not panel.empty \
+                else pd.concat(extra, ignore_index=True)
+    for t in got:
+        diag.append({"ticker": t, "rows": int((panel["ticker"] == t).sum()),
+                     "status": "ok (bulk)"})
+    return panel, diag
 
 
 # ================================================================
@@ -541,39 +616,79 @@ with tab_fetch:
                     "</div>", unsafe_allow_html=True)
     else:
         st.write(f"Ready to fetch **{len(sel)}** tickers · {years} years · {source}")
+
+        if st.button("🔌 Test connection first", use_container_width=True):
+            ok, msg = yf_selftest()
+            st.markdown(f"<div class='strip-{'info' if ok else 'err'}'>"
+                        f"<b>Yahoo Finance:</b> {msg}</div>", unsafe_allow_html=True)
+
         if st.button("⬇ FETCH DATA", type="primary", use_container_width=True):
-            frames, failed = [], []
+            frames, failed, diag = [], [], []
+            panel = pd.DataFrame()
+
             if source.startswith("PSX"):
                 prog = st.progress(0.0)
                 for i, t in enumerate(sel):
                     d = fetch_psx(t, years)
-                    frames.append(d) if d is not None else failed.append(t)
+                    if d is not None:
+                        frames.append(d)
+                        diag.append({"ticker": t, "rows": len(d), "status": "ok (PSX)"})
+                    else:
+                        failed.append(t)
+                        diag.append({"ticker": t, "rows": 0,
+                                     "status": "PSX endpoint returned nothing"})
                     prog.progress((i + 1) / len(sel), text=f"{t} ({i+1}/{len(sel)})")
                 prog.empty()
                 panel = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
             else:
-                with st.spinner("Bulk download from Yahoo Finance..."):
+                with st.spinner("Downloading from Yahoo Finance..."):
                     syms = tuple(f"{t}{cfg['suffix']}" for t in sel)
-                    panel = fetch_yf_bulk(syms, years, adjust)
-                if panel is not None and not panel.empty:
-                    if cfg["suffix"]:
-                        panel["ticker"] = panel["ticker"].str.replace(
-                            cfg["suffix"], "", regex=False)
-                    failed = sorted(set(sel) - set(panel["ticker"]))
-                else:
-                    panel, failed = pd.DataFrame(), sel
+                    panel, diag = fetch_yf(syms, years, adjust)
+                if panel is not None and not panel.empty and cfg["suffix"]:
+                    panel["ticker"] = panel["ticker"].str.replace(
+                        cfg["suffix"], "", regex=False)
+                got = set(panel["ticker"]) if panel is not None and not panel.empty else set()
+                failed = sorted(set(sel) - got)
+
+            st.session_state["diag"] = pd.DataFrame(diag) if diag else pd.DataFrame()
 
             if panel is None or panel.empty:
-                st.markdown("<div class='strip-err'>No data returned. If you are on "
-                            "Streamlit Cloud, the PSX endpoints are often blocked — "
-                            "switch the source to Yahoo Finance.</div>",
-                            unsafe_allow_html=True)
+                ok, msg = (True, "") if source.startswith("PSX") else yf_selftest()
+                if source.startswith("PSX"):
+                    reason = ("PSX endpoints (dps.psx.com.pk) did not respond. They are "
+                              "frequently blocked from cloud hosts. Switch the source to "
+                              "Yahoo Finance in the sidebar.")
+                elif not ok:
+                    reason = f"Yahoo Finance is unreachable from this host — {msg}"
+                else:
+                    reason = ("Yahoo Finance is reachable, but none of your selected "
+                              "tickers returned data. For PSX, Yahoo only covers large "
+                              "caps — try OGDC, LUCK, HBL, MCB, ENGRO, PSO, FFC, MEBL. "
+                              "See the diagnostics table below for the exact reason "
+                              "per ticker.")
+                st.markdown(f"<div class='strip-err'>❌ No data returned.<br>{reason}"
+                            f"</div>", unsafe_allow_html=True)
             else:
-                panel["date"] = pd.to_datetime(panel["date"]).dt.tz_localize(None)
-                panel = panel[["date", "ticker", "close", "volume"]].dropna()
+                panel["date"] = pd.to_datetime(panel["date"])
+                try:
+                    panel["date"] = panel["date"].dt.tz_localize(None)
+                except (TypeError, AttributeError):
+                    panel["date"] = panel["date"].dt.tz_convert(None)
+                panel = panel[["date", "ticker", "close", "volume"]].dropna(subset=["close"])
+                panel["volume"] = panel["volume"].fillna(0)
                 panel = panel.drop_duplicates(subset=["date", "ticker"])
                 st.session_state["panel"] = panel
                 st.session_state["failed"] = failed
+                st.markdown(f"<div class='strip-info'>✅ Loaded "
+                            f"<b>{panel['ticker'].nunique()}</b> tickers, "
+                            f"<b>{len(panel):,}</b> rows.</div>", unsafe_allow_html=True)
+
+        dg = st.session_state.get("diag")
+        if dg is not None and not dg.empty:
+            with st.expander("🔍 Per-ticker diagnostics — why each ticker succeeded or failed",
+                             expanded=("panel" not in st.session_state)):
+                st.dataframe(dg.sort_values("rows"), use_container_width=True,
+                             hide_index=True)
 
     panel = st.session_state.get("panel")
     if panel is not None and not panel.empty:
